@@ -25,6 +25,8 @@ try {
   const [scopeColumns] = await connection.query("SELECT COLUMN_NAME FROM information_schema.columns WHERE table_schema = ? AND table_name = 'scans' AND column_name = 'scan_scope'", [database]);
   if (!scopeColumns.length) await connection.query("ALTER TABLE scans ADD COLUMN scan_scope ENUM('unknown', 'sast', 'sast_dependency') NOT NULL DEFAULT 'unknown' AFTER status");
   const additions = [
+    ["github_accounts", "reconnect_required_at", "DATETIME(3) NULL"],
+    ["github_accounts", "next_authorization_check_at", "DATETIME(3) NULL"],
     ["vulnerabilities", "severity_score", "DECIMAL(3,1) NULL"],
     ["vulnerabilities", "description_source", "ENUM('rule', 'semgrep') NOT NULL DEFAULT 'semgrep'"],
     ["scan_findings", "code_context", "TEXT NULL"],

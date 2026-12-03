@@ -29,6 +29,8 @@ export interface Repository {
   lastCommitCheckAt?: string | null;
   nextCommitCheckAt?: string | null;
   commitCheckError?: string | null;
+  nextScheduledAt?: string | null;
+  lastScheduledScan?: Pick<Scan, "status" | "startedAt" | "errorMessage"> | null;
 }
 
 export interface Vulnerability {
@@ -115,7 +117,7 @@ export interface DashboardData {
   scans: Scan[];
   scanPolicies: Record<string, ScanPolicy>;
   activity: ActivityDay[];
-  github: { connected: boolean; privateAccess: boolean };
+  github: { connected: boolean; privateAccess: boolean; reconnectRequired: boolean };
   billing: {
     subscriptionStatus: string | null;
     plan: string | null;

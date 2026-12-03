@@ -1,6 +1,6 @@
 import "server-only";
 import type { GitHubRepository } from "@/lib/types";
-import { getGitHubAccount } from "@/lib/server/github-account";
+import { flagGitHubReconnect, getGitHubAccount, GITHUB_RECONNECT_MESSAGE } from "@/lib/server/github-account";
 import { ServiceError } from "@/lib/server/errors";
 import { writeFile } from "node:fs/promises";
 import { COMMIT_CHECK_INTERVAL_SECONDS } from "@/lib/scan-policy";
@@ -20,18 +20,26 @@ export class GitHubPollError extends ServiceError {
   }
 }
 
-async function githubResponse(path: string, accessToken: string, headers: Record<string, string> = {}) {
+type GitHubAccount = Awaited<ReturnType<typeof getGitHubAccount>>;
+
+async function requireGitHubAuthentication(response: Response, account: GitHubAccount) {
+  if (response.status !== 401) return;
+  await flagGitHubReconnect(account.userId, account.encryptedToken);
+  throw new GitHubPollError("GITHUB_RECONNECT_REQUIRED", GITHUB_RECONNECT_MESSAGE, 409, 3600);
+}
+
+async function githubResponse(path: string, account: GitHubAccount, headers: Record<string, string> = {}) {
   let response: Response;
   try {
     response = await fetch(`https://api.github.com${path}`, {
-      headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "GitAegis", ...headers },
+      headers: { Authorization: `Bearer ${account.accessToken}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "GitAegis", ...headers },
       cache: "no-store",
       signal: AbortSignal.timeout(15000),
     });
   } catch {
     throw new ServiceError("GITHUB_UNAVAILABLE", "GitHub 연결이 지연되고 있습니다. 잠시 후 다시 시도해 주세요.", 502);
   }
-  if (response.status === 401) throw new GitHubPollError("GITHUB_RECONNECT_REQUIRED", "GitHub가 저장소 접근 인증을 거절했습니다. GitHub 권한을 다시 연결해 주세요.", 409, 3600);
+  await requireGitHubAuthentication(response, account);
   if (response.status === 403 || response.status === 429) {
     const retry = response.headers.get("retry-after");
     const retrySeconds = retry && !Number.isNaN(Number(retry)) ? Number(retry) : Math.ceil((Date.parse(retry ?? "") - Date.now()) / 1000);
@@ -44,8 +52,8 @@ async function githubResponse(path: string, accessToken: string, headers: Record
   return response;
 }
 
-async function githubRequest(path: string, accessToken: string) {
-  const response = await githubResponse(path, accessToken);
+async function githubRequest(path: string, account: GitHubAccount) {
+  const response = await githubResponse(path, account);
   return response.json();
 }
 
@@ -54,30 +62,37 @@ function repositoryDto(repo: GitHubRepoResponse): GitHubRepository {
 }
 
 export async function listGitHubRepositories(userId: string) {
-  const { accessToken, scope } = await getGitHubAccount(userId);
+  const account = await getGitHubAccount(userId);
   const repositories: GitHubRepository[] = [];
   for (let page = 1; page <= 100; page++) {
-    const rows: GitHubRepoResponse[] = await githubRequest(`/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=${page}`, accessToken);
+    const rows: GitHubRepoResponse[] = await githubRequest(`/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=${page}`, account);
     repositories.push(...rows.map(repositoryDto));
-    if (rows.length < 100) return { repositories, privateAccess: scope.split(/[ ,]+/).includes("repo") };
+    if (rows.length < 100) return { repositories, privateAccess: account.scope.split(/[ ,]+/).includes("repo") };
   }
   throw new ServiceError("TOO_MANY_REPOSITORIES", "저장소가 너무 많아 전체 목록을 불러오지 못했습니다.", 422);
 }
 
 export async function getAccessibleRepository(userId: string, githubId: string) {
-  const { accessToken } = await getGitHubAccount(userId);
-  const repo: GitHubRepoResponse = await githubRequest(`/repositories/${githubId}`, accessToken);
+  return accessibleRepository(await getGitHubAccount(userId), githubId);
+}
+
+async function accessibleRepository(account: GitHubAccount, githubId: string) {
+  const repo: GitHubRepoResponse = await githubRequest(`/repositories/${githubId}`, account);
   if (!repo.permissions?.pull) throw new ServiceError("REPOSITORY_ACCESS_DENIED", "읽기 권한이 있는 저장소만 연결할 수 있습니다.", 403);
   return repositoryDto(repo);
 }
 
+export async function checkGitHubAuthorization(account: GitHubAccount) {
+  await githubResponse("/user", account);
+}
+
 export async function latestRepositoryCommit(userId: string, githubId: string, previous: { branch: string | null; etag: string | null }) {
-  const repo = await getAccessibleRepository(userId, githubId);
-  const { accessToken } = await getGitHubAccount(userId);
+  const account = await getGitHubAccount(userId);
+  const repo = await accessibleRepository(account, githubId);
   const name = repo.name.split("/").map(encodeURIComponent).join("/");
   const headers: Record<string, string> = { Accept: "application/vnd.github.sha" };
   if (previous.branch === repo.defaultBranch && previous.etag) headers["If-None-Match"] = previous.etag;
-  const response = await githubResponse(`/repos/${name}/commits/${encodeURIComponent(repo.defaultBranch)}`, accessToken, headers);
+  const response = await githubResponse(`/repos/${name}/commits/${encodeURIComponent(repo.defaultBranch)}`, account, headers);
   const sha = response.status === 304 ? null : (await response.text()).trim();
   if (sha !== null && !/^[a-f0-9]{40}$/i.test(sha)) throw new ServiceError("INVALID_COMMIT", "기본 브랜치의 커밋을 확인하지 못했습니다.", 502);
   return { sha, branch: repo.defaultBranch, etag: response.headers.get("etag")?.slice(0, 255) ?? null,
@@ -85,14 +100,15 @@ export async function latestRepositoryCommit(userId: string, githubId: string, p
 }
 
 export async function downloadRepositorySource(userId: string, githubId: string, archivePath: string, pushedSha?: string) {
-  const repo = await getAccessibleRepository(userId, githubId);
-  const { accessToken } = await getGitHubAccount(userId);
+  const account = await getGitHubAccount(userId);
+  const repo = await accessibleRepository(account, githubId);
   const name = repo.name.split("/").map(encodeURIComponent).join("/");
-  const sha = pushedSha ?? (await githubRequest(`/repos/${name}/commits/${encodeURIComponent(repo.defaultBranch)}`, accessToken)).sha;
+  const sha = pushedSha ?? (await githubRequest(`/repos/${name}/commits/${encodeURIComponent(repo.defaultBranch)}`, account)).sha;
   if (typeof sha !== "string" || !/^[a-f0-9]{40}$/i.test(sha)) throw new ServiceError("INVALID_COMMIT", "기본 브랜치의 커밋을 확인하지 못했습니다.", 502);
   const controller = AbortSignal.timeout(30000);
-  const headers = { Authorization: `Bearer ${accessToken}`, Accept: "application/vnd.github+json", "User-Agent": "GitAegis" };
+  const headers = { Authorization: `Bearer ${account.accessToken}`, Accept: "application/vnd.github+json", "User-Agent": "GitAegis" };
   let response = await fetch(`https://api.github.com/repos/${name}/tarball/${sha}`, { headers, redirect: "manual", cache: "no-store", signal: controller });
+  await requireGitHubAuthentication(response, account);
   if ([301, 302, 307, 308].includes(response.status)) {
     const location = new URL(response.headers.get("location") || "");
     if (location.protocol !== "https:" || location.hostname !== "codeload.github.com") throw new ServiceError("INVALID_ARCHIVE_URL", "저장소 다운로드 주소를 확인하지 못했습니다.", 502);

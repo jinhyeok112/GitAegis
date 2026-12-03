@@ -12,6 +12,7 @@ import VulnerabilityDetail from "@/components/vulnerability-detail";
 import type { DashboardData, GitHubRepository, ScanPolicy, Vulnerability } from "@/lib/types";
 import { loginWithGitHub, reconnectGitHub } from "@/app/actions/auth";
 import { automaticallyReconnectGitHub, clearGitHubReconnectAttempt } from "@/lib/github-reconnect";
+import { scanStatusLabel } from "@/lib/scan-policy";
 
 type View = "overview" | "repositories" | "analysis" | "vulnerabilities" | "account" | "database";
 type IconName = "shield" | "grid" | "repo" | "calendar" | "alert" | "usage" | "search" | "chevron" | "lock" | "check" | "close" | "logout";
@@ -41,7 +42,6 @@ const menu: { id: View; label: string; icon: IconName }[] = [
 ];
 const severityLabel = { critical: "치명적", high: "높음", medium: "중간", low: "낮음", info: "정보" };
 const statusLabel = { new: "새로 발견", open: "미해결", triaging: "검토 중", resolved: "해결", false_positive: "오탐", accepted_risk: "위험 수용" };
-const scanStatusLabel = { queued: "대기", running: "검사 중", completed: "완료", failed: "실패", canceled: "취소" };
 
 type ReconnectState = "check" | "failed" | null;
 export default function Dashboard({ databaseDesign, session, initialData, initialError, githubReconnect }: { databaseDesign: DatabaseDesign; session: Session; initialData: DashboardData | null; initialError: string; githubReconnect: ReconnectState }) {
@@ -157,7 +157,10 @@ function DashboardContent({ databaseDesign, initialData, initialError, githubRec
   const packageFindings = needsReview.filter(item => item.dependency);
   const activeScans = scans.filter(scan => scan.status === "queued" || scan.status === "running");
   const polling = activeScans.length > 0 || scanningRepository !== null;
-  const automaticScansEnabled = connectedRepositories.some(repo => scanPolicies[repo.id]?.scanOnPush || scanPolicies[repo.id]?.scheduledEnabled);
+  const scheduledScansEnabled = connectedRepositories.some(repo => scanPolicies[repo.id]?.scheduledEnabled);
+  const automaticScansEnabled = scheduledScansEnabled || connectedRepositories.some(repo => scanPolicies[repo.id]?.scanOnPush);
+  const needsReconnect = Boolean(data?.github.reconnectRequired || githubReconnectRequired);
+  const authorizationBlocked = needsReconnect || !data?.github.connected;
   useEffect(() => {
     if (!polling && !automaticScansEnabled) return;
     const timer = window.setInterval(() => {
@@ -251,7 +254,17 @@ function DashboardContent({ databaseDesign, initialData, initialError, githubRec
       {dataError && <p className="data-error" role="alert">{dataError}</p>}
       {scanMessage && <p className="scan-notice" role="status">{scanMessage}</p>}
         {scanError && <p className="data-error" role="alert">{scanError}</p>}
-      {(!data.github.connected || !data.github.privateAccess || githubReconnectRequired) && <section className="panel github-connect"><h2>{githubReconnectRequired ? "GitHub 연결 복구" : "GitHub 저장소 권한 연결"}</h2>{githubReconnectRequired ? githubRecovery === "failed" ? <><p role="alert">자동 재연결을 완료하지 못했습니다. GitHub에서 권한을 다시 승인해 주세요. 기존 검사 기록과 설정은 유지됩니다.</p><form action={reconnectGitHub}><button className="button primary">GitHub 권한 다시 연결</button></form></> : <p role="status">GitHub에 자동으로 다시 연결하고 있습니다…</p> : <><p>공개·비공개 저장소를 모두 불러오려면 GitHub에서 저장소 접근을 한 번 승인해 주세요.</p><form action={loginWithGitHub}><button className="button primary">GitHub 저장소 권한 승인</button></form></>}<small>GitHub OAuth의 repo 권한에는 쓰기도 포함됩니다. 현재 서비스는 저장소 조회만 수행합니다.</small></section>}
+      {(authorizationBlocked || !data.github.privateAccess) && <section className="panel github-connect">
+        <h2>{needsReconnect ? "GitHub 권한을 다시 연결해 주세요" : "GitHub 저장소 권한 연결"}</h2>
+        {needsReconnect ? <>
+          <p role="alert">{automaticScansEnabled ? "GitHub 인증이 끊겨 자동 검사가 일시 중지됐습니다." : "GitHub에서 저장소 접근을 거절했습니다."} {scheduledScansEnabled && "권한을 다시 승인하면 놓친 정기분석을 저장소별로 한 번 실행합니다."}</p>
+          {githubRecovery === "connecting" ? <p role="status">GitHub에 다시 연결하고 있습니다…</p> : <form action={reconnectGitHub}><button className="button primary">GitHub 권한 다시 연결</button></form>}
+        </> : <>
+          <p>공개·비공개 저장소를 모두 불러오려면 GitHub에서 저장소 접근을 한 번 승인해 주세요.</p>
+          <form action={loginWithGitHub}><button className="button primary">GitHub 저장소 권한 승인</button></form>
+        </>}
+        <small>GitHub OAuth의 repo 권한에는 쓰기도 포함됩니다. 현재 서비스는 저장소 조회만 수행합니다.</small>
+      </section>}
 
       {view === "overview" && <>
         <section className="dashboard-summary" aria-label="확인할 항목">
@@ -269,7 +282,7 @@ function DashboardContent({ databaseDesign, initialData, initialError, githubRec
       </>}
       {view === "vulnerabilities" && <><div className="filter-toolbar">{repositoryFilter()}<label className="repository-filter"><span>종류</span><select aria-label="취약점 종류" value={findingKind} onChange={event => setFindingKind(event.target.value)}><option value="all">취약점 전체</option><option value="code">코드 취약점</option><option value="dependency">의존성 취약점</option></select></label></div>{findingsPanel()}</>}
 
-      {view === "analysis" && <><AiModelSettings onSaved={loadData} /><AnalysisSettings repositories={connectedRepositories} scans={scans} policies={scanPolicies} onSave={savePolicy} onOpenRepositories={() => navigate("repositories")} /></>}
+      {view === "analysis" && <><AiModelSettings onSaved={loadData} /><AnalysisSettings repositories={connectedRepositories} scans={scans} policies={scanPolicies} authorizationBlocked={authorizationBlocked} onSave={savePolicy} onOpenRepositories={() => navigate("repositories")} /></>}
       {view === "database" && <DatabaseDesignView design={databaseDesign} />}
 
       {view === "repositories" && <section><div className="repository-toolbar"><div className="account-select"><Icon name="repo" /><span>@{user.githubLogin}</span><span className="connection-text">공개·비공개 저장소</span></div><label className="search-field"><Icon name="search" /><input aria-label="저장소 검색" placeholder="저장소 검색" value={search} onChange={event => setSearch(event.target.value)} /></label></div>{data.github.connected && <div className="repository-actions"><button className="button secondary" disabled={githubLoading} onClick={() => void loadGitHubRepositories()}>{githubLoading ? "불러오는 중…" : "목록 새로고침"}</button></div>}{githubError && <p className="data-error" role="alert">{githubError}</p>}<div className="panel import-list">{filteredRepos.map(repo => {
@@ -278,7 +291,7 @@ function DashboardContent({ databaseDesign, initialData, initialError, githubRec
       })}{!githubLoading && !githubError && filteredRepos.length === 0 && <p className="empty-state">{data.github.connected ? "표시할 저장소가 없습니다." : "먼저 GitHub 저장소 접근을 연결해 주세요."}</p>}{githubLoading && <p className="empty-state" role="status">GitHub 저장소 목록을 불러오고 있습니다.</p>}</div><p className="scan-scope-note">수동 검사는 GitHub 기본 브랜치의 코드를 정적 분석하고 npm 잠금 파일이 있으면 의존성을 검사합니다. AI는 탐지된 문제의 수정안 작성에 사용합니다.</p></section>}
 
       {view === "account" && <div className="account-content">
-        <section className="panel github-panel"><div className="panel-heading"><h2>GitHub 계정</h2><span className="connected-status"><Icon name="check" size={15} />로그인됨</span></div><div className="github-profile"><span className="avatar large">{initial}</span><div><strong>{displayName}</strong><p>@{user.githubLogin}</p></div><span className="secondary-text">GitHub 인증 완료</span></div></section>
+        <section className="panel github-panel"><div className="panel-heading"><h2>GitHub 계정</h2><span className="connected-status"><Icon name="check" size={15} />로그인됨</span></div><div className="github-profile"><span className="avatar large">{initial}</span><div><strong>{displayName}</strong><p>@{user.githubLogin}</p></div><span className="secondary-text">{authorizationBlocked ? "저장소 권한 연결 필요" : "저장소 권한 연결됨"}</span></div></section>
         <section className="panel billing-panel"><div className="panel-heading"><h2>구독 및 AI 사용량</h2><span className="status-pill">{data.billing.subscriptionStatus === "active" ? "구독 활성" : data.billing.subscriptionStatus ? "구독 상태 확인 필요" : "구독 없음"}</span></div><div className="billing-grid"><div><span>구독 가격</span><strong>{data.billing.price === null ? "등록 없음" : `${data.billing.price} ${data.billing.currency}`}</strong></div><div><span>이번 달 AI 사용 기록</span><strong>{data.billing.aiRequests}<small>회</small></strong></div><div><span>AI 예상 비용</span><strong>{data.billing.estimatedAiCost === null ? "산정 기록 없음" : `${data.billing.estimatedAiCost} ${data.billing.currency}`}</strong></div></div><p className="billing-note">구독과 사용량은 DB에 기록된 값만 표시합니다.</p></section>
         <section className="panel table-panel"><div className="panel-heading"><h2>스캔 기록</h2>{repositoryFilter()}</div><div className="table-scroll"><table><thead><tr><th>실행 시각</th><th>저장소</th><th>커밋</th><th>실행 방식</th><th>SAST</th><th>의존성</th><th>상태</th></tr></thead><tbody>{filteredScans.map(scan => <tr key={scan.id}><td>{scan.startedAt}</td><td>{repoName(scan.repositoryId)}{!repositories.find(repo => repo.id === scan.repositoryId)?.connected && <span className="recorded-repo-label">기록만 보관</span>}</td><td><code>{scan.commitSha}</code></td><td>{scan.trigger === "push" ? "커밋" : scan.trigger === "schedule" ? "정기" : "수동"}</td><td>{scan.status === "completed" ? scan.sastCount : "—"}</td><td>{scan.scope === "sast" ? "미실행" : scan.status === "completed" ? scan.cveCount : "—"}</td><td><span className={`scan-status ${scan.status}`}>{scanStatusLabel[scan.status]}</span>{scan.errorMessage && <small className="scan-error-detail">{scan.errorMessage}</small>}</td></tr>)}</tbody></table>{filteredScans.length === 0 && <p className="empty-state">이 저장소의 스캔 기록이 없습니다.</p>}</div></section>
         <div className="logout-section"><button className="button secondary" onClick={logout} disabled={loggingOut}><Icon name="logout" size={17} />{loggingOut ? "로그아웃 중…" : "로그아웃"}</button>{logoutError && <p className="logout-error" role="alert">로그아웃하지 못했습니다. 다시 시도해 주세요.</p>}</div>

@@ -70,6 +70,7 @@ globalThis.fetch = async (input, init) => {
   }
   if (url.origin !== "https://api.github.com") return originalFetch(input, init);
   if (headers.get("authorization") !== "Bearer integration-test-token") return Response.json({ message: "Bad credentials" }, { status: 401 });
+  if (url.pathname === "/user") return Response.json({ id: 900000000000001, login: "integration-owner" });
   if (url.pathname === "/user/repos") {
     const page = Number(url.searchParams.get("page"));
     return Response.json(page === 1 ? Array.from({ length: 100 }, (_, i) => repository(i + 1)) : page === 2 ? [repository(101)] : []);

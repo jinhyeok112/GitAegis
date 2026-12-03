@@ -1,6 +1,7 @@
 import type { ScanPolicy } from "@/lib/types";
 
 export const COMMIT_CHECK_INTERVAL_SECONDS = 60;
+export const scanStatusLabel = { queued: "대기", running: "검사 중", completed: "완료", failed: "실패", canceled: "취소" };
 
 export const defaultScanPolicy: ScanPolicy = {
   scanOnPush: false,

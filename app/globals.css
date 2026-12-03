@@ -248,7 +248,7 @@ td code { background: #f1f2f4; padding: 4px 6px; border-radius: 4px; font-size: 
 .analysis-actions { display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 19px 25px; }
 .analysis-actions span { font-size: 12px; color: #4f5865; }
 .analysis-actions .button:disabled { background: #d9dcdf; color: #66707b; border-color: #d9dcdf; cursor: default; }
-.analysis-status { display: grid; grid-template-columns: 1fr 1fr; padding: 20px 24px; gap: 18px; }
+.analysis-status { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 20px 24px; gap: 18px; }
 .analysis-status > div + div { border-left: 1px solid #e0e3e7; padding-left: 22px; }
 .analysis-status span { display: block; font-size: 12px; color: #56606b; }
 .analysis-status strong { display: block; margin-top: 8px; font-size: 14px; font-weight: 650; }

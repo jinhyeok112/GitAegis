@@ -8,6 +8,7 @@ import { before, after, test } from "node:test";
 import mysql from "mysql2/promise";
 import { encode } from "next-auth/jwt";
 import { startApp } from "./helpers/app-server.mjs";
+import { loadServerModule } from "./helpers/server-module.mjs";
 
 const require = createRequire(import.meta.url);
 require("@next/env").loadEnvConfig(process.cwd());
@@ -442,13 +443,15 @@ test("rejected GitHub credentials require reconnection without destroying the ap
     assert.equal(result.code, "GITHUB_RECONNECT_REQUIRED");
     assert.match(result.error, /거절/);
     assert.ok(!JSON.stringify(result).includes("revoked-test-token"));
-    assert.equal((await request("/api/dashboard")).status, 200);
+    const dashboard = await request("/api/dashboard");
+    assert.equal(dashboard.status, 200);
+    assert.equal((await dashboard.json()).github.reconnectRequired, true);
     const [after] = await db.execute("SELECT COUNT(*) AS count FROM scans s JOIN repositories r ON r.id = s.repository_id WHERE r.user_id = ?", [userId]);
     assert.equal(after[0].count, history[0].count);
     const settings = await (await request("/api/ai/settings")).json();
     assert.equal(settings.selection.model, "cohere/north-mini-code:free");
   } finally {
-    await db.execute("UPDATE github_accounts SET encrypted_access_token = ? WHERE user_id = ?", [before[0].encrypted_access_token, userId]);
+    await db.execute("UPDATE github_accounts SET encrypted_access_token = ?, reconnect_required_at = NULL WHERE user_id = ?", [before[0].encrypted_access_token, userId]);
   }
 });
 
@@ -537,4 +540,68 @@ test("automatic scans poll commits without webhooks, preserve checkpoints, back 
   }, "Due scheduled scan did not complete");
   const [next] = await db.execute("SELECT next_scheduled_at > UTC_TIMESTAMP(3) AS planned FROM repositories WHERE id = ?", [id]);
   assert.equal(next[0].planned, 1);
+});
+
+test("scheduled analysis exposes revoked GitHub access and catches up after reauthorization", async () => {
+  const retryId = randomUUID();
+  const waitingId = randomUUID();
+  const pool = mysql.createPool({ host: process.env.MYSQL_HOST || "127.0.0.1", port: Number(process.env.MYSQL_PORT || 3306),
+    user: process.env.MYSQL_USER, password: process.env.MYSQL_PASSWORD || "", database });
+  const { saveGitHubAccount } = loadServerModule("lib/server/github-account.ts", {
+    "@/lib/server/db": { getDatabase: () => pool },
+    "@/lib/server/token-encryption": { encryptGitHubToken: encryptedToken },
+  });
+  try {
+    await db.execute(`INSERT INTO repositories (id, user_id, github_repository_id, full_name, visibility, scheduled_scan_enabled, next_scheduled_at)
+      VALUES (?, ?, 105, 'integration-owner/repository-105', 'public', TRUE, UTC_TIMESTAMP(3) + INTERVAL 1 DAY),
+             (?, ?, 106, 'integration-owner/repository-106', 'private', TRUE, UTC_TIMESTAMP(3) + INTERVAL 1 DAY)`,
+    [retryId, userId, waitingId, userId]);
+    // Exercise the scheduled scan's 401 independently of the early probe.
+    await db.execute("UPDATE github_accounts SET encrypted_access_token = ?, next_authorization_check_at = UTC_TIMESTAMP(3) + INTERVAL 1 DAY WHERE user_id = ?",
+      [encryptedToken("revoked-test-token"), userId]);
+    await db.execute("UPDATE repositories SET next_scheduled_at = UTC_TIMESTAMP(3) WHERE id = ?", [retryId]);
+    await waitFor(async () => {
+      const data = await (await request("/api/dashboard")).json();
+      return data.github.reconnectRequired && data.repositories.find(repo => repo.id === retryId)?.lastScheduledScan?.status === "failed";
+    }, "Scheduled scan's authorization failure was not visible in the dashboard");
+    const [failed] = await db.execute("SELECT id, error_message FROM scans WHERE repository_id = ?", [retryId]);
+    assert.equal(failed.length, 1);
+    assert.match(failed[0].error_message, /거절/);
+
+    await db.execute("UPDATE repositories SET next_scheduled_at = UTC_TIMESTAMP(3) - INTERVAL 1 MINUTE WHERE id = ?", [waitingId]);
+    // Run the scheduler against the same isolated database while the account is blocked.
+    const { enqueueScheduledScan } = loadServerModule("lib/server/automatic-scans.ts", {
+      "@/lib/server/db": { getDatabase: () => pool },
+      "@/lib/server/manual-scan": {},
+    });
+    await enqueueScheduledScan();
+    const [waiting] = await db.execute("SELECT next_scheduled_at < UTC_TIMESTAMP(3) AS still_due, (SELECT COUNT(*) FROM scans WHERE repository_id = ?) AS scans FROM repositories WHERE id = ?", [waitingId, waitingId]);
+    assert.equal(waiting[0].still_due, 1);
+    assert.equal(waiting[0].scans, 0);
+
+    assert.equal(await saveGitHubAccount({ id: githubUserId, login: "integration-owner", email: null }, token, "repo"), userId);
+    await waitFor(async () => {
+      const data = await (await request("/api/dashboard")).json();
+      return !data.github.reconnectRequired && [retryId, waitingId].every(id => data.repositories.find(repo => repo.id === id)?.lastScheduledScan?.status === "completed");
+    }, "Reauthorization did not run the failed and overdue schedules");
+    const [scans] = await db.execute("SELECT id, status, commit_sha, sast_count FROM scans WHERE repository_id IN (?, ?) ORDER BY created_at", [retryId, waitingId]);
+    assert.equal(scans.length, 3);
+    assert.equal(scans.find(scan => scan.id === failed[0].id).status, "failed");
+    for (const scan of scans.filter(scan => scan.status === "completed")) {
+      assert.equal(scan.commit_sha, "a".repeat(40));
+      assert.ok(scan.sast_count > 0);
+    }
+    await enqueueScheduledScan();
+    const [count] = await db.execute("SELECT COUNT(*) AS count FROM scans WHERE repository_id IN (?, ?)", [retryId, waitingId]);
+    assert.equal(count[0].count, 3);
+
+    // A fresh 401 from an isolated GitHub fixture should be detectable before the next schedule.
+    await db.execute("UPDATE github_accounts SET encrypted_access_token = ?, next_authorization_check_at = UTC_TIMESTAMP(3) WHERE user_id = ?",
+      [encryptedToken("revoked-test-token"), userId]);
+    await waitFor(async () => (await (await request("/api/dashboard")).json()).github.reconnectRequired,
+      "The background authorization check did not detect revoked credentials before the next run");
+  } finally {
+    await saveGitHubAccount({ id: githubUserId, login: "integration-owner", email: null }, token, "repo");
+    await pool.end();
+  }
 });

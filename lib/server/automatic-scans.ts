@@ -1,11 +1,39 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import type { RowDataPacket } from "mysql2";
+import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import { COMMIT_CHECK_INTERVAL_SECONDS, nextScheduledScan } from "@/lib/scan-policy";
 import { getDatabase, isDatabaseConfigured } from "@/lib/server/db";
 import { ServiceError } from "@/lib/server/errors";
 import { runNextAutomaticScan } from "@/lib/server/manual-scan";
-import { GitHubPollError, latestRepositoryCommit } from "@/lib/server/github";
+import { checkGitHubAuthorization, GitHubPollError, latestRepositoryCommit } from "@/lib/server/github";
+import { getGitHubAccount, GITHUB_AUTHORIZATION_CHECK_MINUTES, GITHUB_RECONNECT_MESSAGE } from "@/lib/server/github-account";
+
+export async function checkScheduledGitHubAccess() {
+  const db = getDatabase();
+  const [rows] = await db.execute<RowDataPacket[]>(`SELECT a.user_id, a.encrypted_access_token FROM github_accounts a
+    WHERE a.reconnect_required_at IS NULL AND (a.next_authorization_check_at IS NULL OR a.next_authorization_check_at <= UTC_TIMESTAMP(3))
+      AND EXISTS (SELECT 1 FROM repositories r WHERE r.user_id = a.user_id AND r.connected = TRUE AND r.scheduled_scan_enabled = TRUE)
+    ORDER BY a.next_authorization_check_at, a.user_id LIMIT 1`);
+  const due = rows[0];
+  if (!due) return;
+  const [claim] = await db.execute<ResultSetHeader>(`UPDATE github_accounts
+    SET next_authorization_check_at = TIMESTAMPADD(MINUTE, ?, UTC_TIMESTAMP(3)), updated_at = updated_at
+    WHERE user_id = ? AND BINARY encrypted_access_token = ? AND reconnect_required_at IS NULL
+      AND (next_authorization_check_at IS NULL OR next_authorization_check_at <= UTC_TIMESTAMP(3))`,
+    [GITHUB_AUTHORIZATION_CHECK_MINUTES, due.user_id, due.encrypted_access_token]);
+  if (!claim.affectedRows) return;
+  try {
+    await checkGitHubAuthorization(await getGitHubAccount(String(due.user_id)));
+  } catch (error) {
+    if (!(error instanceof ServiceError)) throw error;
+    if (error instanceof GitHubPollError && error.retryAfterSeconds > GITHUB_AUTHORIZATION_CHECK_MINUTES * 60) {
+      await db.execute(`UPDATE github_accounts
+        SET next_authorization_check_at = GREATEST(next_authorization_check_at, TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3))), updated_at = updated_at
+        WHERE user_id = ? AND BINARY encrypted_access_token = ? AND reconnect_required_at IS NULL`,
+        [error.retryAfterSeconds, due.user_id, due.encrypted_access_token]);
+    }
+  }
+}
 
 export async function pollRepositoryCommit() {
   const connection = await getDatabase().getConnection();
@@ -19,7 +47,8 @@ export async function pollRepositoryCommit() {
       SELECT id, UTC_TIMESTAMP(3) FROM repositories WHERE connected = TRUE AND scan_on_push = TRUE`);
     const [rows] = await connection.execute<RowDataPacket[]>(`SELECT c.*, r.user_id, r.github_repository_id
       FROM repository_commit_checks c JOIN repositories r ON r.id = c.repository_id
-      WHERE r.connected = TRUE AND r.scan_on_push = TRUE AND c.next_check_at <= UTC_TIMESTAMP(3)
+      JOIN github_accounts a ON a.user_id = r.user_id
+      WHERE r.connected = TRUE AND r.scan_on_push = TRUE AND a.reconnect_required_at IS NULL AND c.next_check_at <= UTC_TIMESTAMP(3)
       ORDER BY c.next_check_at, c.repository_id LIMIT 1`);
     const repo = rows[0];
     if (!repo) return;
@@ -40,6 +69,7 @@ export async function pollRepositoryCommit() {
       await connection.commit();
     } catch (error) {
       await connection.rollback();
+      if (error instanceof ServiceError && error.code === "GITHUB_RECONNECT_REQUIRED") return;
       const message = error instanceof ServiceError ? error.message : "커밋 변경을 확인하지 못했습니다. 서버 연결 상태를 확인해 주세요.";
       await connection.execute(`UPDATE repository_commit_checks SET error_message = ?, next_check_at = TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3))
         WHERE repository_id = ?`, [message, error instanceof GitHubPollError ? error.retryAfterSeconds : COMMIT_CHECK_INTERVAL_SECONDS, repo.repository_id]);
@@ -62,11 +92,16 @@ export async function enqueueScheduledScan() {
     await connection.beginTransaction();
     // Store the next slot and enqueue the current slot together. This also
     // initializes policies saved before automatic scanning was available.
-    const [rows] = await connection.execute<RowDataPacket[]>(`SELECT id, next_scheduled_at, scheduled_scan_frequency,
-      scheduled_scan_weekday, scheduled_scan_time FROM repositories
-      WHERE connected = TRUE AND scheduled_scan_enabled = TRUE
-        AND (next_scheduled_at IS NULL OR next_scheduled_at <= UTC_TIMESTAMP(3))
-      ORDER BY next_scheduled_at, id LIMIT 1 FOR UPDATE SKIP LOCKED`);
+    const [rows] = await connection.execute<RowDataPacket[]>(`SELECT r.id, r.next_scheduled_at, r.scheduled_scan_frequency,
+        r.scheduled_scan_weekday, r.scheduled_scan_time FROM repositories r
+      JOIN github_accounts a ON a.user_id = r.user_id
+      LEFT JOIN scans latest ON latest.id = (SELECT s.id FROM scans s WHERE s.repository_id = r.id AND s.trigger_type = 'schedule'
+        ORDER BY s.created_at DESC, s.id DESC LIMIT 1)
+      WHERE r.connected = TRUE AND r.scheduled_scan_enabled = TRUE AND a.reconnect_required_at IS NULL
+        AND (r.next_scheduled_at IS NULL OR r.next_scheduled_at <= UTC_TIMESTAMP(3)
+          OR (latest.status = 'failed' AND latest.error_message IN (?, ?, ?) AND latest.started_at < a.updated_at))
+      ORDER BY r.next_scheduled_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`,
+      [GITHUB_RECONNECT_MESSAGE, "GitHub 계정을 다시 연결해 주세요.", "저장소를 불러오려면 GitHub 계정을 다시 연결해 주세요."]);
     const repo = rows[0];
     if (repo) {
       const next = nextScheduledScan(new Date(), {
@@ -116,6 +151,13 @@ export function startAutomaticScanWorker() {
     }
   }
 
+  async function checkAccess() {
+    try { await checkScheduledGitHubAccess(); }
+    catch { console.error("GitHub authorization check unavailable. Check database readiness."); }
+    finally { setTimeout(() => void checkAccess(), 15000).unref(); }
+  }
+
   setTimeout(() => void tick(), 5000).unref();
   setTimeout(() => void poll(), 1000).unref();
+  setTimeout(() => void checkAccess(), 1000).unref();
 }

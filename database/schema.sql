@@ -14,6 +14,8 @@ CREATE TABLE github_accounts (
   user_id CHAR(36) PRIMARY KEY,
   encrypted_access_token TEXT NOT NULL,
   scope VARCHAR(1000) NOT NULL,
+  reconnect_required_at DATETIME(3) NULL,
+  next_authorization_check_at DATETIME(3) NULL,
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   CONSTRAINT fk_github_accounts_user FOREIGN KEY (user_id) REFERENCES users(id)
 );

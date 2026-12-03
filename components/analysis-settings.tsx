@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { defaultScanPolicy } from "@/lib/scan-policy";
+import { defaultScanPolicy, scanStatusLabel } from "@/lib/scan-policy";
 import type { Repository, Scan, ScanPolicy } from "@/lib/types";
 
 const weekdays = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"];
@@ -12,10 +12,11 @@ function scheduleLabel(policy: ScanPolicy) {
   return `${policy.frequency === "daily" ? "매일" : `매주 ${weekdays[policy.weekday - 1]}`} ${policy.time} · 한국 시간`;
 }
 
-export default function AnalysisSettings({ repositories, scans, policies, onSave, onOpenRepositories }: {
+export default function AnalysisSettings({ repositories, scans, policies, authorizationBlocked, onSave, onOpenRepositories }: {
   repositories: Repository[];
   scans: Scan[];
   policies: Record<string, ScanPolicy>;
+  authorizationBlocked: boolean;
   onSave: (repositoryId: string, policy: ScanPolicy) => Promise<void>;
   onOpenRepositories: () => void;
 }) {
@@ -27,6 +28,8 @@ export default function AnalysisSettings({ repositories, scans, policies, onSave
   const selected = repositories.find(repo => repo.id === selectedId);
   const draft = drafts[selectedId] ?? policies[selectedId] ?? defaultScanPolicy;
   const latestScan = scans.find(scan => scan.repositoryId === selectedId);
+  const latestScheduled = selected?.lastScheduledScan;
+  const scheduledEnabled = policies[selectedId]?.scheduledEnabled;
   const isDirty = selected ? JSON.stringify(draft) !== JSON.stringify(policies[selectedId] ?? defaultScanPolicy) : false;
   const validTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time);
 
@@ -81,7 +84,7 @@ export default function AnalysisSettings({ repositories, scans, policies, onSave
           <label className="analysis-toggle"><span><strong>커밋 시 분석</strong><small>1분마다 기본 브랜치를 확인하고, 기준 커밋 이후 변경이 있으면 최신 커밋을 검사합니다.</small></span><input type="checkbox" checked={draft.scanOnPush} onChange={event => change("scanOnPush", event.target.checked)} /></label>
           {selected?.commitCheckError && <p className="data-error" role="alert">{selected.commitCheckError}</p>}
           {selected?.lastCommitCheckAt && <p className="schedule-preview">최근 커밋 확인 {selected.lastCommitCheckAt}</p>}
-          {policies[selectedId]?.scanOnPush && <p className="schedule-preview">다음 커밋 확인 예정 <strong>{selected?.nextCommitCheckAt ?? "준비 중"}</strong> · 한국 시간</p>}
+          {policies[selectedId]?.scanOnPush && <p className="schedule-preview">다음 커밋 확인 <strong>{authorizationBlocked ? "GitHub 재연결 대기" : selected?.nextCommitCheckAt ?? "준비 중"}</strong></p>}
         </div>
         <div className="analysis-section">
           <label className="analysis-toggle"><span><strong>정기 분석</strong><small>커밋이 없어도 설정한 시각에 기본 브랜치를 다시 검사합니다.</small></span><input type="checkbox" checked={draft.scheduledEnabled} onChange={event => change("scheduledEnabled", event.target.checked)} /></label>
@@ -97,7 +100,12 @@ export default function AnalysisSettings({ repositories, scans, policies, onSave
       </section>
       <section className="panel analysis-status" aria-label="분석 상태 요약">
         <div><span>마지막 검사</span><strong>{latestScan?.startedAt ?? "기록 없음"}</strong></div>
-        <div><span>정기 분석</span><strong>{scheduleLabel(policies[selectedId] ?? defaultScanPolicy)}</strong></div>
+        <div><span>다음 정기분석</span><strong>{!scheduledEnabled ? "사용 안 함" : authorizationBlocked ? "GitHub 재연결 대기" : selected?.nextScheduledAt ?? "일정 계산 중"}</strong></div>
+        <div>
+          <span>최근 정기분석</span>
+          <strong>{latestScheduled ? `${scanStatusLabel[latestScheduled.status]} · ${latestScheduled.startedAt}` : "기록 없음"}</strong>
+          {latestScheduled?.errorMessage && <small className="scan-error-detail">{latestScheduled.errorMessage}</small>}
+        </div>
       </section>
     </div>
   </div>;
